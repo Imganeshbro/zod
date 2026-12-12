@@ -548,6 +548,77 @@ test("abortEarly does not leak into safeParse", () => {
   expect(schema.safeParse({ a: 1, b: 2, c: 3 }).error!.issues).toHaveLength(3);
 });
 
+test("abortEarly reports only the first issue, on every parse surface", async () => {
+  const schema = z.object({ a: z.string().min(3), b: z.number(), c: z.string() });
+  const mini = zm.object({ a: zm.string().check(zm.minLength(3)), b: zm.number(), c: zm.string() });
+  const input = { a: "x", b: "y", c: 1 };
+  const first = [schema.safeParse(input).error!.issues[0]];
+  expect(first[0]).toMatchObject({ code: "too_small", path: ["a"] });
+
+  const opts = { abortEarly: true } as const;
+  const thrown = (fn: () => unknown): unknown => {
+    try {
+      return fn();
+    } catch (err) {
+      return (err as z.ZodError).issues;
+    }
+  };
+  const rejected = (p: Promise<unknown>) => p.catch((err) => (err as z.ZodError).issues);
+  for (const issues of [
+    schema.safeParse(input, opts).error!.issues,
+    (await schema.safeParseAsync(input, opts)).error!.issues,
+    schema.safeDecode(input as any, opts).error!.issues,
+    thrown(() => schema.parse(input, opts)),
+    await rejected(schema.parseAsync(input, opts)),
+    z.safeParse(schema, input, opts).error!.issues,
+    z.core.safeParse(schema, input, opts).error!.issues,
+    mini.safeParse(input, opts).error!.issues,
+    zm.safeParse(mini, input, opts).error!.issues,
+    thrown(() => zm.parse(mini, input, opts)),
+  ]) {
+    expect(issues).toEqual(first);
+  }
+  expect(schema.safeParse({ a: "xyz", b: 1, c: "z" }, opts)).toEqual({
+    success: true,
+    data: { a: "xyz", b: 1, c: "z" },
+  });
+});
+
+test("abortEarly keeps less detail where an issue nests the issues it replaced", () => {
+  // a union's per-option lists and a catch callback's issues stop where each walk stopped
+  const union = z.union([z.object({ a: z.string(), b: z.string() }), z.object({ a: z.number(), b: z.number() })]);
+  const [iss] = union.safeParse({ a: true, b: true }, { abortEarly: true }).error!.issues as [
+    z.core.$ZodIssueInvalidUnion,
+  ];
+  expect(iss.errors.map((e) => e.map((i) => i.path))).toEqual([[["a"]], [["a"]]]);
+
+  const seen: number[] = [];
+  const caught = z.object({ a: z.number(), b: z.number() }).catch((ctx) => {
+    seen.push(ctx.issues.length);
+    return { a: 0, b: 0 };
+  });
+  caught.parse({ a: "x", b: "y" });
+  caught.parse({ a: "x", b: "y" }, { abortEarly: true });
+  expect(seen).toEqual([2, 1]);
+});
+
+test("a container that stopped early runs no `when` check on its unfinished value", () => {
+  // the stopped object never parsed `b`, so the refinement would read a missing key
+  const obj = z.object({ a: z.number(), b: z.string() }).refine((v) => v.b.length > 0, { when: () => true });
+  const input = { a: "x", b: "y" };
+  expect(obj.safeParse(input, { abortEarly: true }).error!.issues).toEqual([obj.safeParse(input).error!.issues[0]]);
+  expect(z.validate(obj, input)).toBe(false);
+
+  // a record never stops, so its `when` check still runs and keeps the intersection from reconciling the key rejection away
+  const rec = z.intersection(
+    z.record(z.string().regex(/^a/), z.any()).refine(() => false, { when: () => true }),
+    z.record(z.string().regex(/^b/), z.any())
+  );
+  expect(rec.safeParse({ a1: 1, b1: 2 }).success).toBe(false);
+  expect(rec.safeParse({ a1: 1, b1: 2 }, { abortEarly: true }).success).toBe(false);
+  expect(z.validate(rec, { a1: 1, b1: 2 })).toBe(false);
+});
+
 test("a callback after the first failure never runs, so validate answers where safeParse throws", () => {
   const boom = (): never => {
     throw new RangeError("boom");

@@ -27,7 +27,7 @@ export const _parse: (_Err: $ZodErrorClass) => $Parse = (_Err) => {
       throw new core.$ZodAsyncError();
     }
     if (result.issues.length) {
-      const e = new (_params?.Err ?? _Err)(result.issues.map((iss) => util.finalizeIssue(iss, ctx, core.config())));
+      const e = new (_params?.Err ?? _Err)(finalizeIssues(result.issues, ctx));
       util.captureStackTrace(e, _params?.callee ?? fn);
       throw e;
     }
@@ -51,7 +51,7 @@ export const _parseAsync: (_Err: $ZodErrorClass) => $ParseAsync = (_Err) => {
     let result = schema._zod.run({ value, issues: [] }, ctx);
     if (result instanceof Promise) result = await result;
     if (result.issues.length) {
-      const e = new (params?.Err ?? _Err)(result.issues.map((iss) => util.finalizeIssue(iss, ctx, core.config())));
+      const e = new (params?.Err ?? _Err)(finalizeIssues(result.issues, ctx));
       util.captureStackTrace(e, params?.callee ?? fn);
       throw e;
     }
@@ -86,7 +86,7 @@ function failure(Err: $ZodErrorClass, issues: errors.$ZodRawIssue[], ctx: schema
     success: false,
     get error() {
       if (!error) {
-        error = new Err(issues.map((iss) => util.finalizeIssue(iss, ctx, core.config())));
+        error = new Err(finalizeIssues(issues, ctx));
         // finalizeIssue drops `input`, so the built error holds nothing; keeping the raw issues past this point pins the parsed value for the life of the result
         issues = undefined as any;
         ctx = undefined as any;
@@ -100,6 +100,12 @@ function failure(Err: $ZodErrorClass, issues: errors.$ZodRawIssue[], ctx: schema
       ctx = undefined as any;
     },
   };
+}
+
+// abortEarly reports only the first issue, so only it pays finalizeIssue
+function finalizeIssues(issues: errors.$ZodRawIssue[], ctx: schemas.ParseContextInternal): errors.$ZodIssue[] {
+  const config = core.config();
+  return (ctx.abortEarly ? issues.slice(0, 1) : issues).map((iss) => util.finalizeIssue(iss, ctx, config));
 }
 
 export type $SafeParseAsync = <T extends schemas.$ZodType>(

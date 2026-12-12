@@ -21,8 +21,8 @@ export interface ParseContext<T extends errors.$ZodIssueBase = never> {
   readonly reportInput?: boolean;
   /** Skip eval-based fast path. Default `false`. */
   readonly jitless?: boolean;
-  /** Abort validation after the first error. Default `false`. */
-  // readonly abortEarly?: boolean;
+  /** Stop at the first issue and report only that one. Default `false`. */
+  readonly abortEarly?: boolean;
 }
 
 /** @internal */
@@ -30,8 +30,6 @@ export interface ParseContextInternal<T extends errors.$ZodIssueBase = never> ex
   readonly async?: boolean | undefined;
   readonly direction?: "forward" | "backward";
   readonly skipChecks?: boolean;
-  /** Set only by `validate`/`validateAsync`. A container may stop before its next child, never inside one, so a map entry and a tuple's fixed items parse whole. */
-  readonly abortEarly?: boolean;
 }
 
 /** Gives a container cycle support: `attach` wraps its parse, and `alloc` registers the object it builds into before any child is parsed so a reference back to the same input resolves to it. */
@@ -1918,7 +1916,10 @@ export const $ZodArray: core.$constructor<$ZodArray> = /*@__PURE__*/ core.$const
       } else {
         handleArrayResult(result, payload, i);
         // the element's payload is authoritative here, since handleArrayResult forwards every issue; an object's is not, because it drops a failed absent optional
-        if (abortEarly && result.issues.length !== 0 && util.aborted(result)) break;
+        if (abortEarly && result.issues.length !== 0 && util.aborted(result)) {
+          payload.aborted = true;
+          break;
+        }
       }
     }
 
@@ -2139,7 +2140,7 @@ function handleCatchall(
   let seen = 0;
   for (const key in input) {
     if (abortEarly && payload.issues.length !== seen) {
-      if (util.aborted(payload, seen)) break;
+      if (util.stopEarly(payload, seen)) break;
       seen = payload.issues.length;
     }
     // Must precede the __proto__ branch: a declared key is not unrecognized, even though the shape loop deliberately strips __proto__ from the parsed output.
@@ -2245,7 +2246,7 @@ export const $ZodObject: core.$constructor<$ZodObject> = /*@__PURE__*/ core.$con
 
     for (const key of value.allKeys) {
       if (abortEarly && payload.issues.length !== seen) {
-        if (util.aborted(payload, seen)) break;
+        if (util.stopEarly(payload, seen)) break;
         seen = payload.issues.length;
       }
       if (key === "__proto__") continue;
@@ -2300,6 +2301,7 @@ export const $ZodObjectJIT: core.$constructor<$ZodObject> = /*@__PURE__*/ core.$
           }
           if (${id}_ab && ctx && ctx.abortEarly) {
             payload.value = newResult;
+            payload.aborted = true;
             return payload;
           }`;
 
@@ -2354,6 +2356,7 @@ export const $ZodObjectJIT: core.$constructor<$ZodObject> = /*@__PURE__*/ core.$
           });
           if (ctx && ctx.abortEarly) {
             payload.value = newResult;
+            payload.aborted = true;
             return payload;
           }
         }
@@ -3169,28 +3172,31 @@ export const $ZodTuple: core.$constructor<$ZodTuple> = /*@__PURE__*/ core.$const
       }
     }
 
+    // the rest's issues land after the fixed items' so the issue order follows the path
+    const rest: ParsePayload<any[]> | undefined = def.rest ? { value: payload.value, issues: [] } : undefined;
     // sound because rest is non-empty exactly when every fixed index is present, the one case handleTupleResults cannot discard an item's issues
-    if (def.rest && !itemAborted) {
-      let seen = payload.issues.length;
+    if (itemAborted && input.length > items.length) rest!.aborted = true;
+    else if (rest) {
+      let seen = 0;
       // the loop's own `let i` gives each async element its own index
       for (let i = items.length; i < input.length; i++) {
-        if (abortEarly && payload.issues.length !== seen) {
-          if (util.aborted(payload, seen)) break;
-          seen = payload.issues.length;
+        if (abortEarly && rest.issues.length !== seen) {
+          if (util.stopEarly(rest, seen)) break;
+          seen = rest.issues.length;
         }
-        const result = def.rest._zod.run({ value: input[i], issues: [] }, ctx);
+        const result = def.rest!._zod.run({ value: input[i], issues: [] }, ctx);
         if (result instanceof Promise) {
-          proms.push(result.then((r) => handleTupleResult(r, payload, i)));
+          proms.push(result.then((r) => handleTupleResult(r, rest, i)));
         } else {
-          handleTupleResult(result, payload, i);
+          handleTupleResult(result, rest, i);
         }
       }
     }
 
     if (proms.length) {
-      return Promise.all(proms).then(() => handleTupleResults(itemResults, payload, items, input, optoutStart));
+      return Promise.all(proms).then(() => handleTupleResults(itemResults, payload, items, input, optoutStart, rest));
     }
-    return handleTupleResults(itemResults, payload, items, input, optoutStart);
+    return handleTupleResults(itemResults, payload, items, input, optoutStart, rest);
   };
 });
 
@@ -3215,7 +3221,8 @@ function handleTupleResults(
   final: ParsePayload<any[]>,
   items: readonly $ZodType[],
   input: unknown[],
-  optoutStart: number
+  optoutStart: number,
+  rest: ParsePayload | undefined
 ) {
   // Walk results in order. Mirror $ZodObject's swallow-on-absent-optional rule, but only after `optoutStart`: the first index where the output tuple tail can be absent.
   for (let i = 0; i < items.length; i++) {
@@ -3234,6 +3241,10 @@ function handleTupleResults(
       util.pushPrefixed(final.issues, i, r.issues);
     }
     final.value[i] = r.value;
+  }
+  if (rest) {
+    for (const iss of rest.issues) final.issues.push(iss);
+    if (rest.aborted) final.aborted = true;
   }
 
   // Drop trailing slots that produced `undefined` for absent input
@@ -3558,7 +3569,7 @@ export const $ZodMap: core.$constructor<$ZodMap> = /*@__PURE__*/ core.$construct
 
     for (const [key, value] of input) {
       if (abortEarly && payload.issues.length !== seen) {
-        if (util.aborted(payload, seen)) break;
+        if (util.stopEarly(payload, seen)) break;
         seen = payload.issues.length;
       }
       const keyResult = def.keyType._zod.run({ value: key, issues: [] }, ctx);
@@ -3669,7 +3680,7 @@ export const $ZodSet: core.$constructor<$ZodSet> = /*@__PURE__*/ core.$construct
     let seen = payload.issues.length;
     for (const item of input) {
       if (abortEarly && payload.issues.length !== seen) {
-        if (util.aborted(payload, seen)) break;
+        if (util.stopEarly(payload, seen)) break;
         seen = payload.issues.length;
       }
       const result = def.valueType._zod.run({ value: item, issues: [] }, ctx);

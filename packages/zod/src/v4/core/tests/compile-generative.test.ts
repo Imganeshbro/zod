@@ -443,3 +443,74 @@ function checkSeed(seed: number): void {
     expect(() => compileFn(g.schema), `${g.desc}: compile refused`).not.toThrow();
   }
 }
+
+// an abortEarly union keeps less of each failed option: every option's list is a non-empty prefix of the full one
+function expectFirstIssue(ae: z.core.$ZodIssue, full: z.core.$ZodIssue, label: string): void {
+  if (full.code !== "invalid_union") return void expect(ae, label).toEqual(full);
+  const { errors: aeErrors, ...aeRest } = ae as z.core.$ZodIssueInvalidUnion;
+  const { errors: fullErrors, ...fullRest } = full;
+  expect(aeRest, label).toEqual(fullRest);
+  expect(aeErrors.length, `${label}: options`).toBe(fullErrors.length);
+  aeErrors.forEach((list, i) => {
+    expect(list.length, `${label}: option ${i}`).toBeGreaterThan(0);
+    expect(list.length, `${label}: option ${i}`).toBeLessThanOrEqual(fullErrors[i]!.length);
+    list.forEach((iss, j) => expectFirstIssue(iss, fullErrors[i]![j]!, `${label}: option ${i} issue ${j}`));
+  });
+}
+
+test("abortEarly reports exactly the issue a full parse reports first", async () => {
+  const failures: string[] = [];
+  for (let seed = 1; seed <= SEEDS; seed++) {
+    try {
+      await checkAbortEarly(seed);
+    } catch (err) {
+      failures.push((err as Error).message.split("\n")[0]!);
+    }
+  }
+  expect(failures).toEqual([]);
+});
+
+async function checkAbortEarly(seed: number): Promise<void> {
+  const c: Ctx = { rand: mulberry32(seed), calls: new Map(), nextCallback: 0 };
+  const g = gen(c, 3);
+  const compiled = compile(g.schema);
+  const corrupt = (n: number) => {
+    let v = g.valid();
+    for (let i = 0; i < n; i++) v = g.corrupt(v);
+    return v;
+  };
+  const inputs = [g.valid(), corrupt(1), corrupt(2), corrupt(3), corrupt(4), pick(c, JUNK)];
+  for (const input of inputs) {
+    const label = `seed ${seed} ${g.desc} input ${describe(input)}`;
+    c.calls.clear();
+    const full = attempt(() => g.schema.safeParse(input));
+    const fullCalls = new Map(c.calls);
+    const runs: [string, () => unknown][] = [
+      ["safeParse", () => g.schema.safeParse(input, { abortEarly: true })],
+      ["compiled", () => compiled.safeParse(input, { abortEarly: true })],
+    ];
+    for (const [name, run] of runs) {
+      c.calls.clear();
+      const ae = attempt(run) as typeof full;
+      // a callback past the first failure never runs, so abortEarly can answer where the full parse throws, never the reverse
+      if (ae.threw) expect(full.threw, `${label} ${name}: throw`).toBe(ae.threw);
+      // the compiled fast pass may run a callback once before the runtime re-parse runs it again
+      for (const [id, n] of c.calls) {
+        expect(n, `${label} ${name}: callback ${id}`).toBeLessThanOrEqual(2 * (fullCalls.get(id) ?? 0));
+      }
+      if (full.threw) continue;
+      expect(ae.value!.success, `${label} ${name}: verdict`).toBe(full.value!.success);
+      if (full.value!.success) {
+        expect(ae.value!.data, `${label} ${name}: data`).toStrictEqual(full.value!.data);
+        continue;
+      }
+      const issues = ae.value!.error!.issues;
+      expect(issues.length, `${label} ${name}: issue count`).toBe(1);
+      expectFirstIssue(issues[0]!, full.value!.error!.issues[0]!, `${label} ${name}`);
+    }
+    if (full.threw || full.value!.success) continue;
+    const asyncIssues = (await g.schema.safeParseAsync(input, { abortEarly: true })).error!.issues;
+    expect(asyncIssues.length, `${label} async: issue count`).toBe(1);
+    expectFirstIssue(asyncIssues[0]!, full.value!.error!.issues[0]!, `${label} async`);
+  }
+}

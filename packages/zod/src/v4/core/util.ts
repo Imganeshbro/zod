@@ -933,6 +933,13 @@ export function aborted(x: schemas.ParsePayload, startIndex = 0): boolean {
   return false;
 }
 
+// stops a container under abortEarly and marks it, so no `when` check reads its unfinished value
+export function stopEarly(x: schemas.ParsePayload, startIndex: number): boolean {
+  if (!aborted(x, startIndex)) return false;
+  x.aborted = true;
+  return true;
+}
+
 // Checks for explicit abort (continue === false), as opposed to implicit abort (continue === undefined). Used to respect `abort: true` in .refine() even for checks that have a `when` function.
 export function explicitlyAborted(x: schemas.ParsePayload, startIndex = 0): boolean {
   if (x.aborted === true) return true;
