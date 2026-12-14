@@ -335,6 +335,11 @@ test("a composed schema rejects whatever one of its members rejects alone", () =
     closed: { type: "object", properties: { a: n }, additionalProperties: false },
     "additionalProperties not": { type: "object", properties: { a: n }, additionalProperties: { not: {} } },
     "closed patternProperties": { type: "object", patternProperties: { "^a": n }, additionalProperties: false },
+    "patternProperties with additionalProperties schema": {
+      type: "object",
+      patternProperties: { "^a": n },
+      additionalProperties: n,
+    },
     propertyNames: { type: "object", propertyNames: { pattern: "^a" } },
     "property const": { type: "object", properties: { role: { const: "user" } } },
     maxProperties: { type: "object", maxProperties: 1 },
@@ -841,6 +846,98 @@ test("multiple patternProperties with additionalProperties false", () => {
   });
   expect(schema.parse({ S_a: "a", N_b: 1 })).toEqual({ S_a: "a", N_b: 1 });
   expect(() => schema.parse({ S_a: "a", N_b: 1, other: "value" })).toThrow();
+});
+
+test("patternProperties with additionalProperties schema", () => {
+  const schema = fromJSONSchema({
+    type: "object",
+    patternProperties: {
+      "^flag_": { type: "boolean" },
+    },
+    additionalProperties: { type: "string" },
+  });
+  expect(schema.parse({})).toEqual({});
+  expect(schema.parse({ flag_a: true })).toEqual({ flag_a: true });
+  expect(schema.parse({ flag_a: true, region: "us" })).toEqual({ flag_a: true, region: "us" });
+  const bad = schema.safeParse({ region: 42 });
+  expect(bad.success).toBe(false);
+  expect(bad.error!.issues[0]).toMatchObject({ code: "invalid_type", path: ["region"] });
+  expect(() => schema.parse({ flag_a: "yes", region: "us" })).toThrow();
+});
+
+test("patternProperties and properties with additionalProperties schema", () => {
+  const schema = fromJSONSchema({
+    type: "object",
+    properties: {
+      id: { type: "number" },
+    },
+    patternProperties: {
+      "^flag_": { type: "boolean" },
+    },
+    additionalProperties: { type: "string" },
+    required: ["id"],
+  });
+  expect(schema.parse({ id: 1, flag_a: true, region: "us" })).toEqual({ id: 1, flag_a: true, region: "us" });
+  expect(() => schema.parse({ id: 1, region: 42 })).toThrow();
+  expect(() => schema.parse({ id: "bad", flag_a: true, region: "us" })).toThrow();
+});
+
+test("multiple and empty patternProperties with additionalProperties schema", () => {
+  const multi = fromJSONSchema({
+    type: "object",
+    patternProperties: {
+      "^S_": { type: "string" },
+      "^N_": { type: "number" },
+    },
+    additionalProperties: { type: "boolean" },
+  });
+  expect(multi.parse({ S_a: "a", N_b: 1, extra: true })).toEqual({ S_a: "a", N_b: 1, extra: true });
+  expect(() => multi.parse({ S_a: "a", N_b: 1, extra: "no" })).toThrow();
+
+  const empty = fromJSONSchema({
+    type: "object",
+    patternProperties: {},
+    additionalProperties: { type: "string" },
+  });
+  expect(empty.parse({ region: "us" })).toEqual({ region: "us" });
+  expect(() => empty.parse({ region: 42 })).toThrow();
+});
+
+test("patternProperties with additionalProperties defaults, $ref, and { not: {} }", () => {
+  const withDefault = fromJSONSchema({
+    type: "object",
+    patternProperties: { "^flag_": { type: "boolean" } },
+    additionalProperties: { type: "object", properties: { count: { type: "number", default: 0 } } },
+  });
+  expect(withDefault.parse({ flag_a: true, meta: {} })).toEqual({ flag_a: true, meta: { count: 0 } });
+  expect(() => withDefault.parse({ flag_a: true, meta: { count: "x" } })).toThrow();
+
+  const withRef = fromJSONSchema({
+    $defs: { Tag: { type: "string", minLength: 2 } },
+    type: "object",
+    patternProperties: { "^flag_": { type: "boolean" } },
+    additionalProperties: { $ref: "#/$defs/Tag" },
+  });
+  expect(withRef.parse({ flag_a: true, region: "us" })).toEqual({ flag_a: true, region: "us" });
+  expect(() => withRef.parse({ flag_a: true, region: "x" })).toThrow();
+
+  const withNot = fromJSONSchema({
+    type: "object",
+    patternProperties: { "^flag_": { type: "boolean" } },
+    additionalProperties: { not: {} },
+  });
+  expect(withNot.parse({ flag_a: true })).toEqual({ flag_a: true });
+  expect(() => withNot.parse({ flag_a: true, region: "us" })).toThrow();
+
+  const withCustomError = fromJSONSchema({
+    type: "object",
+    patternProperties: { "^flag_": { type: "boolean" } },
+    additionalProperties: { type: "string" },
+  });
+  const errResult = withCustomError.safeParse({ region: 42 }, { error: () => "custom error" });
+  expect(errResult.success).toBe(false);
+  expect(errResult.error!.issues[0]!.message).toBe("custom error");
+  expect(() => z.toJSONSchema(withCustomError)).not.toThrow();
 });
 
 test("default value", () => {

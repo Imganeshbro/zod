@@ -1,6 +1,6 @@
 import type * as JSONSchema from "../core/json-schema.js";
 import { type $ZodRegistry, globalRegistry } from "../core/registries.js";
-import { assignProp, isPlainObject } from "../core/util.js";
+import { assignProp, isPlainObject, pushPrefixed } from "../core/util.js";
 import * as _checks from "./checks.js";
 import * as _iso from "./iso.js";
 import type { ZodNumber, ZodString, ZodType } from "./schemas.js";
@@ -628,7 +628,7 @@ function convertBaseSchema(schema: JSONSchema.JSONSchema, ctx: ConversionContext
       const requiredSet = new Set(schema.required || []);
 
       const additionalSchema =
-        typeof schema.additionalProperties === "object"
+        typeof schema.additionalProperties === "object" && schema.additionalProperties !== null
           ? convertSchema(schema.additionalProperties as JSONSchema.JSONSchema, ctx)
           : undefined;
 
@@ -645,10 +645,13 @@ function convertBaseSchema(schema: JSONSchema.JSONSchema, ctx: ConversionContext
         const patternProps = schema.patternProperties;
         const patternKeys = Object.keys(patternProps);
         const looseRecords: ZodType[] = [];
+        const patterns: RegExp[] = [];
 
         for (const pattern of patternKeys) {
           const patternValue = convertSchema(patternProps[pattern] as JSONSchema.JSONSchema, ctx);
-          const keySchema = z.string().regex(new RegExp(pattern));
+          const regex = new RegExp(pattern);
+          patterns.push(regex);
+          const keySchema = z.string().regex(regex);
           looseRecords.push(z.looseRecord(keySchema, patternValue));
         }
 
@@ -673,18 +676,29 @@ function convertBaseSchema(schema: JSONSchema.JSONSchema, ctx: ConversionContext
           zodSchema = result;
         }
 
-        // When additionalProperties is false, reject keys that are neither defined in properties nor matched by any patternProperty.
-        if (schema.additionalProperties === false) {
-          const propertyKeys = Object.keys(shape);
-          const patterns = patternKeys.map((p) => new RegExp(p));
+        // Enforce additionalProperties (false or a subschema) on keys matched by neither properties nor patternProperties.
+        if (schema.additionalProperties === false || additionalSchema) {
+          const propertyKeys = new Set(Object.keys(shape));
           const basePatternSchema = zodSchema;
           zodSchema = zodSchema.check((payload) => {
             if (!isPlainObject(payload.value)) return;
             const unrecognized: string[] = [];
             for (const key of Object.keys(payload.value)) {
-              if (propertyKeys.includes(key)) continue;
+              if (propertyKeys.has(key)) continue;
               if (patterns.some((regex) => regex.test(key))) continue;
-              unrecognized.push(key);
+              if (additionalSchema) {
+                const result = additionalSchema._zod.run({ value: payload.value[key], issues: [] }, { async: false });
+                if (result instanceof Promise) {
+                  throw new Error("Async schemas are not supported in additionalProperties");
+                }
+                if (result.issues.length) {
+                  pushPrefixed(payload.issues, key, result.issues);
+                } else {
+                  assignProp(payload.value, key, result.value);
+                }
+              } else {
+                unrecognized.push(key);
+              }
             }
             if (unrecognized.length) {
               payload.issues.push({
